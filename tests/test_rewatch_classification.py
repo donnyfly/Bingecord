@@ -68,7 +68,7 @@ def test_wetrakr_projects_journal_removals_before_rewatch_label(tmp_path,monkeyp
 
 @pytest.mark.parametrize('episode',[False,True])
 @pytest.mark.parametrize('session',[None,123])
-def test_simkl_changed_timestamp_requires_explicit_session_for_rewatch_label(tmp_path,monkeypatch,episode,session):
+def test_simkl_changed_timestamp_requires_explicit_session_for_rewatch_label(tmp_path,monkeypatch,caplog,episode,session):
     async def run():
         from test_notification_preview import bot
         monkeypatch.setattr(storage_module,'DATA_PATH',str(tmp_path/'store.json'))
@@ -90,9 +90,17 @@ def test_simkl_changed_timestamp_requires_explicit_session_for_rewatch_label(tmp
         else:
             checkpoint = bot.parse_iso('2026-10-03T00:00:00Z')
             unseen = {**item, 'movie': {'title':'Unseen', 'ids':{'simkl':78}}}
-            args = (object(),'1','42','Viewer',object(),[item,unseen],checkpoint,None)
-            assert await bot.process_movies(*args) == (1, True)
-            assert await bot.process_movies(*args) == (0, True)
+            seeded = {**item, 'movie': {'title':'Planned', 'ids':{'simkl':79}},
+                      'last_watched_at':'2026-10-04T10:00:00Z', 'rewatch_id':None}
+            # Initial history can remember a planned movie's ID with no watch.
+            await store.record_activity_batch('1','42',[bot.movie_key('movies',79)],{},[])
+            args = (object(),'1','42','Viewer',object(),[item,unseen,seeded],checkpoint,None)
+            with caplog.at_level('INFO', logger='tracker-bot'):
+                assert await bot.process_movies(*args, diagnose=True) == (2, True)
+                assert await bot.process_movies(*args, diagnose=True) == (0, True)
+            assert 'first watch at or before movie checkpoint' in caplog.text
+            assert 'watch time already seen' in caplog.text
+            assert descriptions[1] == 'Watched **Planned**'
         assert descriptions and descriptions[0].startswith('Rewatched' if session else 'Watched')
     asyncio.run(run())
 

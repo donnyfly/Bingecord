@@ -756,15 +756,27 @@ async def process_shows(ch,g,uid,name,member,t,items,profile,batch=None):
     if count and batch is None: await evaluate_achievements(g,uid,notify_channel=ch)
     return count,ok
 
-async def process_movies(ch,g,uid,name,member,items,since,profile,batch=None,scope="movies"):
+async def process_movies(ch,g,uid,name,member,items,since,profile,batch=None,scope="movies",diagnose=False):
     announced=await storage.get_announced(g,uid); state=await storage.get_activity_state(g,uid); watches=state["watch_times"]; p=await prefs(g,uid); count=0; ok=True
+    decisions = []
     for x in items or []:
         m=x.get("movie") or {}; ids=m.get("ids") or {}; sid=ids.get("simkl"); wr=x.get("last_watched_at")
-        if sid is None or not wr: continue
-        dt=parse_iso(wr); k=movie_key("movies",sid); prev=watches.get(k); prevdt=parse_iso(prev) if prev else None; changed=k in announced and prevdt and dt>prevdt
-        if k in announced and not changed: continue
+        dt = parse_iso(wr)
+        k = movie_key("movies", sid)
+        prev = watches.get(k)
+        reason = None
+        if sid is None or not wr:
+            reason = "missing movie ID or watch time"
+        elif k in announced and prev:
+            if dt <= parse_iso(prev):
+                reason = "watch time already seen"
+        elif dt <= since:
+            reason = "first watch at or before movie checkpoint"
+        if diagnose:
+            decisions.append((sid, wr, prev, reason or "eligible for delivery"))
+        if reason:
+            continue
         rw=bool(x.get('rewatch_id'))
-        if k not in announced and dt<=since: continue
         title=m.get("title","a movie"); poster=simkl_poster_url(m.get("poster")); image=None
         anime_movie = bool(
             ids.get("mal")
@@ -863,6 +875,11 @@ async def process_movies(ch,g,uid,name,member,items,since,profile,batch=None,sco
             ok=False
             continue
         count+=1
+    if diagnose:
+        decisions.sort(key=lambda row: parse_iso(row[1]), reverse=True)
+        log.info("SIMKL movie check for user %s in guild %s: %d candidate(s), %d accepted; "
+                 "latest (SIMKL ID, incoming watch time, last seen watch time, decision): %s",
+                 uid,g,len(decisions),count,decisions[:10])
     if count and batch is None: await evaluate_achievements(g,uid,notify_channel=ch)
     return count,ok
 
@@ -1379,6 +1396,8 @@ async def poll_one(ch,g,uid,u,gu,request_cache=None,force_reconcile=False,batch=
     await evaluate_achievements(g,uid)
 
     if ch is None:
+        if force_reconcile:
+            log.info("SIMKL movie check for user %s in guild %s: no Discord posting channel available.",uid,g)
         await storage.update_poll_health(g,uid,last_success_at=now_iso(),last_error="",
                                          consecutive_failures=0,flush=True)
         return 0
@@ -1404,6 +1423,9 @@ async def poll_one(ch,g,uid,u,gu,request_cache=None,force_reconcile=False,batch=
             t == "movies" and had_watch_baseline and since != EPOCH_ISO
             and (force_reconcile or periodic_reconcile)
         )
+        if force_reconcile and t == "movies":
+            log.info("SIMKL movie check for user %s in guild %s: checkpoint=%s, activity=%s, "
+                     "delta=%s, full history recovery=%s",uid,g,since,stamp,has_delta,recover_movies)
         if not has_delta and not recover_movies:
             continue
         try:
@@ -1444,7 +1466,8 @@ async def poll_one(ch,g,uid,u,gu,request_cache=None,force_reconcile=False,batch=
                         # The movie processor compares known movies to their
                         # saved watch time and still gates unseen titles by since.
                         watch_items = list(by_movie.values())
-                    wc,wo=await process_movies(ch,g,uid,name,member,watch_items,sdt,profile,batch=batch)
+                    wc,wo=await process_movies(ch,g,uid,name,member,watch_items,sdt,profile,batch=batch,
+                                               diagnose=force_reconcile)
             if not has_delta:
                 sc,so=0,True
             elif batch is None:
