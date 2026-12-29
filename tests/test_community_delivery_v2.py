@@ -3,7 +3,7 @@ from copy import deepcopy
 from datetime import datetime,timedelta,timezone
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from PIL import Image
 from discord import app_commands
 from test_notification_preview import bot,_interaction
@@ -47,6 +47,9 @@ def test_debug_community_reading_goal_without_a_live_event(tmp_path, monkeypatch
     import trackerbot.core.storage as storage_module
 
     async def run():
+        clock = Mock(wraps=datetime)
+        clock.now.return_value = datetime(2026, 11, 24, 12, tzinfo=timezone.utc)
+        monkeypatch.setattr(bot, "datetime", clock)
         monkeypatch.setattr(storage_module, "DATA_PATH", str(tmp_path / "store.json"))
         store = storage_module.Storage()
         monkeypatch.setattr(store, "get_timezone", AsyncMock(return_value={"name": "UTC"}))
