@@ -1265,6 +1265,8 @@ async def notify_history_backfill(guild_id_value, uid, xp_earned, progression, c
     return False
 
 async def poll_one(ch,g,uid,u,gu,request_cache=None,force_reconcile=False,batch=None):
+    if request_cache is None:
+        request_cache = {}
     previous_failures=gu.get("consecutive_failures",0)
     await storage.update_poll_health(g,uid,last_poll_at=now_iso(),flush=False)
     if await storage.prepare_empty_history_repair(g,uid):
@@ -1282,7 +1284,8 @@ async def poll_one(ch,g,uid,u,gu,request_cache=None,force_reconcile=False,batch=
         await mark_poll_failure(g,uid,error,previous_failures)
         log.error("Failed validating SIMKL token for user %s: %s: %s",uid,type(exc).__name__,exc)
         return 0
-    if not gu.get("history_seeded"):
+    had_watch_baseline = bool(gu.get("history_seeded"))
+    if not had_watch_baseline:
         try:
             async with history_backfill_semaphore:
                 token=await seed_history(g,uid,u,token,request_cache)
@@ -1396,12 +1399,19 @@ async def poll_one(ch,g,uid,u,gu,request_cache=None,force_reconcile=False,batch=
         a=activities.get(ACTIVITY_KEYS[t]) or {}
         stamp=a.get("all")
         log.debug("Check %s/%s: SIMKL %s activity=%r checkpoint=%s",g,uid,t,stamp,since)
-        if not stamp or parse_iso(stamp)<=sdt:
+        has_delta = bool(stamp and parse_iso(stamp) > sdt)
+        recover_movies = (
+            t == "movies" and had_watch_baseline and since != EPOCH_ISO
+            and (force_reconcile or periodic_reconcile)
+        )
+        if not has_delta and not recover_movies:
             continue
         try:
-            items,token=await cached_simkl_items(
-                uid,u,token,t,date_from=since,request_cache=request_cache
-            )
+            items = []
+            if has_delta:
+                items,token=await cached_simkl_items(
+                    uid,u,token,t,date_from=since,request_cache=request_cache
+                )
 
             if t=="anime":
                 anime_shows,anime_movies=await cached_split_anime_items(uid,items,request_cache)
@@ -1412,8 +1422,25 @@ async def poll_one(ch,g,uid,u,gu,request_cache=None,force_reconcile=False,batch=
             else:
                 status_items=items
                 if t=="shows":wc,wo=await process_shows(ch,g,uid,name,member,t,items,profile,batch=batch)
-                else:wc,wo=await process_movies(ch,g,uid,name,member,items,sdt,profile,batch=batch)
-            if batch is None:
+                else:
+                    watch_items = items
+                    if recover_movies:
+                        # Reuse the reconciliation snapshot. SIMKL can return a
+                        # watch here before it appears in activities or a delta.
+                        full_items,token=await cached_simkl_items(
+                            uid,u,token,t,request_cache=request_cache,timeout=HISTORY_FETCH_TIMEOUT_SECONDS
+                        )
+                        cutoff = max(sdt, datetime.now(timezone.utc) - timedelta(days=1))
+                        delta_ids = {((row.get("movie") or {}).get("ids") or {}).get("simkl") for row in items}
+                        watch_items = items + [
+                            row for row in full_items
+                            if ((row.get("movie") or {}).get("ids") or {}).get("simkl") not in delta_ids
+                            and row.get("last_watched_at") and parse_iso(row["last_watched_at"]) > cutoff
+                        ]
+                    wc,wo=await process_movies(ch,g,uid,name,member,watch_items,sdt,profile,batch=batch)
+            if not has_delta:
+                sc,so=0,True
+            elif batch is None:
                 sc,so=await process_status(ch,g,uid,name,member,t,status_items,profile)
             else:
                 # Completion rollups run after final episode posts, allowing a merge.
@@ -1430,9 +1457,9 @@ async def poll_one(ch,g,uid,u,gu,request_cache=None,force_reconcile=False,batch=
 
             posted+=wc+sc
             if so and wo:
-                if batch is None:
+                if has_delta and batch is None:
                     await storage.update_last_checked(g,uid,t,to_iso(parse_iso(stamp)))
-                else:
+                elif has_delta:
                     checkpoints.append((t,to_iso(parse_iso(stamp))))
             else:
                 cycle_errors.append(f"{t}: partial post failure")

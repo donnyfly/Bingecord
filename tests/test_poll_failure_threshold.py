@@ -1,6 +1,7 @@
 """Chronically failing SIMKL links must stop being polled automatically."""
 import asyncio
 import os
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -16,6 +17,62 @@ from trackerbot.integrations.simkl_client import SimklAuthError  # noqa: E402
 GUILD='123'
 BROKEN='41'
 HEALTHY='42'
+
+
+def test_manual_full_sync_posts_new_movie_even_when_activity_stamp_is_stale(monkeypatch):
+    async def run():
+        now = datetime.now(timezone.utc)
+        checkpoint = (now - timedelta(hours=1)).isoformat()
+        watched_at = (now - timedelta(minutes=20)).isoformat()
+        rows = [
+            {"movie": {"ids": {"simkl": 10}}, "last_watched_at": watched_at},
+            {"movie": {"ids": {"simkl": 11}}, "last_watched_at": checkpoint},
+        ]
+        store = SimpleNamespace(
+            prepare_empty_history_repair=AsyncMock(return_value=False),
+            get_progression=AsyncMock(return_value={"history_xp_seeded": True, "history_xp_notification_sent": True}),
+            get_last_checked=AsyncMock(return_value=dict.fromkeys(bot.MEDIA_TYPES, checkpoint)),
+            get_statistics_reconcile_time=AsyncMock(return_value=now.isoformat()),
+            update_last_checked=AsyncMock(), update_poll_health=AsyncMock(), flush=AsyncMock(),
+        )
+        monkeypatch.setattr(bot, "storage", store)
+        monkeypatch.setattr(bot, "valid_token", AsyncMock(return_value="token"))
+        monkeypatch.setattr(bot, "cached_simkl_activities", AsyncMock(return_value=(
+            {bot.ACTIVITY_KEYS["movies"]: {"all": checkpoint}}, "token",
+        )))
+        monkeypatch.setattr(bot, "reconcile_watch_progression", AsyncMock(return_value=("token", 0)))
+        monkeypatch.setattr(bot, "resolve_member", AsyncMock(return_value=(object(), "Viewer")))
+        monkeypatch.setattr(bot, "evaluate_achievements", AsyncMock())
+        monkeypatch.setattr(bot, "feature_enabled", AsyncMock(return_value=False))
+        monkeypatch.setattr(bot, "notify_level_up", AsyncMock())
+        monkeypatch.setattr(bot, "notify_challenge_rewards", AsyncMock())
+        history = AsyncMock(return_value=(rows, "token"))
+        monkeypatch.setattr(bot, "cached_simkl_items", history)
+        movies = AsyncMock(return_value=(1, True))
+        monkeypatch.setattr(bot, "process_movies", movies)
+        status = AsyncMock(return_value=(0, True))
+        monkeypatch.setattr(bot, "process_status", status)
+        channel = object()
+        account = {"simkl_account_id": "test"}
+        member = {"history_seeded": True}
+        assert await bot.poll_one(channel, GUILD, HEALTHY, account, member) == 0
+        history.assert_not_awaited()
+        assert await bot.poll_one(channel, GUILD, HEALTHY, account, member, force_reconcile=True) == 1
+        assert movies.await_args.args[5] == rows[:1]
+        assert history.await_args.args[3] == "movies"
+        status.assert_not_awaited()
+        store.update_last_checked.assert_not_awaited()
+
+        bot.cached_simkl_activities.return_value = (
+            {bot.ACTIVITY_KEYS["movies"]: {"all": watched_at}}, "token",
+        )
+        history.side_effect = [(rows[:1], "token"), (rows, "token")]
+        assert await bot.poll_one(channel, GUILD, HEALTHY, account, member, force_reconcile=True) == 1
+        assert movies.await_args.args[5] == rows[:1]
+        assert status.await_args.args[5] == "movies"
+        store.update_last_checked.assert_awaited_once()
+
+    asyncio.run(run())
 
 
 async def make_store(monkeypatch,tmp_path):
