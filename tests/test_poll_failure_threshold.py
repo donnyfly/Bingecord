@@ -26,7 +26,7 @@ def test_manual_full_sync_posts_new_movie_even_when_activity_stamp_is_stale(monk
         watched_at = (now - timedelta(minutes=20)).isoformat()
         rows = [
             {"movie": {"ids": {"simkl": 10}}, "last_watched_at": watched_at},
-            {"movie": {"ids": {"simkl": 11}}, "last_watched_at": checkpoint},
+            {"movie": {"ids": {"simkl": 11}}, "last_watched_at": (now - timedelta(days=2)).isoformat()},
         ]
         store = SimpleNamespace(
             prepare_empty_history_repair=AsyncMock(return_value=False),
@@ -71,6 +71,18 @@ def test_manual_full_sync_posts_new_movie_even_when_activity_stamp_is_stale(monk
         assert movies.await_args.args[5] == rows[:1]
         assert status.await_args.args[5] == "movies"
         store.update_last_checked.assert_awaited_once()
+
+        # The delta includes the same ID with an older watch. Use the full
+        # snapshot for watch delivery, even if the movie checkpoint moved ahead.
+        newer_checkpoint = (now - timedelta(minutes=10)).isoformat()
+        store.get_last_checked.return_value["movies"] = newer_checkpoint
+        bot.cached_simkl_activities.return_value[0][bot.ACTIVITY_KEYS["movies"]]["all"] = now.isoformat()
+        stale_delta = [{**rows[0], "last_watched_at": checkpoint}]
+        history.side_effect = [(stale_delta, "token"), (rows, "token")]
+        assert await bot.poll_one(channel, GUILD, HEALTHY, account, member, force_reconcile=True) == 1
+        assert movies.await_args.args[5] == rows[:1]
+        assert movies.await_args.args[6] == bot.parse_iso(newer_checkpoint)
+        assert status.await_args.args[6] == stale_delta
 
     asyncio.run(run())
 

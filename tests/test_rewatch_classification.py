@@ -87,7 +87,12 @@ def test_simkl_changed_timestamp_requires_explicit_session_for_rewatch_label(tmp
               'show' if episode else 'movie':{'title':'Title','ids':{'simkl':77}},
               'seasons':[{'number':1,'episodes':[{'number':1,'watched_at':'2026-10-02T10:00:00Z'}]}]}
         if episode:await bot.process_shows(object(),'1','42','Viewer',object(),'shows',[item],None)
-        else:await bot.process_movies(object(),'1','42','Viewer',object(),[item],bot.parse_iso('2026-09-20T00:00:00Z'),None)
+        else:
+            checkpoint = bot.parse_iso('2026-10-03T00:00:00Z')
+            unseen = {**item, 'movie': {'title':'Unseen', 'ids':{'simkl':78}}}
+            args = (object(),'1','42','Viewer',object(),[item,unseen],checkpoint,None)
+            assert await bot.process_movies(*args) == (1, True)
+            assert await bot.process_movies(*args) == (0, True)
         assert descriptions and descriptions[0].startswith('Rewatched' if session else 'Watched')
     asyncio.run(run())
 

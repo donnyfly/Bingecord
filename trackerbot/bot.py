@@ -1425,18 +1425,25 @@ async def poll_one(ch,g,uid,u,gu,request_cache=None,force_reconcile=False,batch=
                 else:
                     watch_items = items
                     if recover_movies:
-                        # Reuse the reconciliation snapshot. SIMKL can return a
-                        # watch here before it appears in activities or a delta.
+                        # A delta may contain a status change or an older watch
+                        # for a movie whose latest watch is in the snapshot.
                         full_items,token=await cached_simkl_items(
                             uid,u,token,t,request_cache=request_cache,timeout=HISTORY_FETCH_TIMEOUT_SECONDS
                         )
-                        cutoff = max(sdt, datetime.now(timezone.utc) - timedelta(days=1))
-                        delta_ids = {((row.get("movie") or {}).get("ids") or {}).get("simkl") for row in items}
-                        watch_items = items + [
-                            row for row in full_items
-                            if ((row.get("movie") or {}).get("ids") or {}).get("simkl") not in delta_ids
-                            and row.get("last_watched_at") and parse_iso(row["last_watched_at"]) > cutoff
-                        ]
+                        cutoff = datetime.now(timezone.utc) - timedelta(days=1)
+                        by_movie = {
+                            ((row.get("movie") or {}).get("ids") or {}).get("simkl"): row
+                            for row in items
+                        }
+                        for row in full_items:
+                            simkl_id = ((row.get("movie") or {}).get("ids") or {}).get("simkl")
+                            watched_at = parse_iso(row.get("last_watched_at"))
+                            delta_watch = parse_iso(by_movie.get(simkl_id, {}).get("last_watched_at"))
+                            if simkl_id is not None and watched_at > max(cutoff, delta_watch):
+                                by_movie[simkl_id] = row
+                        # The movie processor compares known movies to their
+                        # saved watch time and still gates unseen titles by since.
+                        watch_items = list(by_movie.values())
                     wc,wo=await process_movies(ch,g,uid,name,member,watch_items,sdt,profile,batch=batch)
             if not has_delta:
                 sc,so=0,True
