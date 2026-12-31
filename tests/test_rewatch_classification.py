@@ -101,6 +101,14 @@ def test_simkl_changed_timestamp_requires_explicit_session_for_rewatch_label(tmp
             assert 'first watch at or before movie checkpoint' in caplog.text
             assert 'watch time already seen' in caplog.text
             assert descriptions[1] == 'Watched **Planned**'
+            if session is not None:
+                actual = {**item, 'rewatch_id': 456, 'last_watched_at':'2026-10-02T15:00:00Z'}
+                recovery_cutoff = bot.parse_iso('2026-10-02T00:00:00Z')
+                args = (object(),'1','42','Viewer',object(),[actual],checkpoint,None)
+                assert await bot.process_movies(*args, rewatch_since=recovery_cutoff) == (1, True)
+                actual['last_watched_at'] = '2026-10-03T15:00:00Z'
+                assert await bot.process_movies(*args, rewatch_since=recovery_cutoff) == (0, True)
+                assert descriptions[-1] == 'Rewatched **Title**'
         assert descriptions and descriptions[0].startswith('Rewatched' if session else 'Watched')
     asyncio.run(run())
 

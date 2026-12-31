@@ -48,6 +48,8 @@ def test_manual_full_sync_posts_new_movie_even_when_activity_stamp_is_stale(monk
         monkeypatch.setattr(bot, "notify_challenge_rewards", AsyncMock())
         history = AsyncMock(return_value=(rows, "token"))
         monkeypatch.setattr(bot, "cached_simkl_items", history)
+        rewatch_plan = AsyncMock(return_value=(False, "token"))
+        monkeypatch.setattr(bot, "simkl_can_read_rewatches", rewatch_plan)
         movies = AsyncMock(return_value=(1, True))
         monkeypatch.setattr(bot, "process_movies", movies)
         status = AsyncMock(return_value=(0, True))
@@ -83,6 +85,22 @@ def test_manual_full_sync_posts_new_movie_even_when_activity_stamp_is_stale(monk
         assert movies.await_args.args[5] == rows[:1]
         assert movies.await_args.args[6] == bot.parse_iso(newer_checkpoint)
         assert status.await_args.args[6] == stale_delta
+
+        rewatch = {**rows[0], "rewatch_id": 100}
+        rewatch_plan.return_value = (True, "token")
+        bot.cached_simkl_activities.return_value[0][bot.ACTIVITY_KEYS["movies"]]["all"] = newer_checkpoint
+        history.side_effect = [(rows, "token"), ([rows[0], rewatch, rewatch], "token")]
+        assert await bot.poll_one(channel, GUILD, HEALTHY, account, member, force_reconcile=True) == 1
+        assert history.await_args.kwargs["allow_rewatch"] is True
+        assert history.await_args.kwargs["date_from"]
+        assert movies.await_args.args[5] == [rows[0], rewatch]
+        assert movies.await_args.kwargs["rewatch_since"] < bot.parse_iso(newer_checkpoint)
+
+        bot.cached_simkl_activities.return_value[0][bot.ACTIVITY_KEYS["movies"]]["all"] = now.isoformat()
+        history.side_effect = [(rows[:1], "token"), ([rewatch], "token")]
+        assert await bot.poll_one(channel, GUILD, HEALTHY, account, member) == 1
+        assert history.await_args.kwargs["date_from"] == bot.to_iso(bot.parse_iso(newer_checkpoint))
+        assert movies.await_args.args[5] == [rows[0], rewatch]
 
     asyncio.run(run())
 

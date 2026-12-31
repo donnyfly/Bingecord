@@ -309,6 +309,8 @@ class SimklClient:
         media_type: str,
         date_from: str | None = None,
         timeout: float | None = None,
+        *,
+        allow_rewatch: bool = False,
     ) -> list:
         """
         Get watched-item data for one media type.
@@ -327,6 +329,8 @@ class SimklClient:
         params = self._params(extended=extended, episode_watched_at="yes", include_all_episodes="yes", language="en")
         if date_from:
             params["date_from"] = date_from
+        if allow_rewatch:
+            params["allow_rewatch"] = "yes"
 
         data = await self._get(
             f"/sync/all-items/{media_type}", token, params=params, timeout=timeout

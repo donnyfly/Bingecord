@@ -32,6 +32,10 @@ def test_full_history_requests_completed_and_dropped_episode_rows(monkeypatch):
         assert params["episode_watched_at"]=="yes"
         assert params["include_all_episodes"]=="yes"
         assert params["language"]=="en"
+        assert "allow_rewatch" not in params
+        await client.get_all_items("token", "movies", date_from="2026-12-30T06:06:00Z", allow_rewatch=True)
+        assert request.await_args.kwargs["params"]["allow_rewatch"] == "yes"
+        assert request.await_args.kwargs["params"]["date_from"] == "2026-12-30T06:06:00Z"
     asyncio.run(scenario())
 
 

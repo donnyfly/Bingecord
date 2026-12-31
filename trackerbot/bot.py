@@ -78,6 +78,7 @@ STATUS_TEXT={"watching":"Started watching","plantowatch":"Planned to watch","com
 MEDIA_STYLES={"shows":(0x3498DB,"📺 TV"),"anime":(0xE91E63,"🌸 Anime"),"movies":(0xF1C40F,"🎬 Movie"),"manga":(0x9A8CE8,"Manga")}
 HISTORY_FETCH_TIMEOUT_SECONDS=120; CHECKNOW_COOLDOWN_SECONDS=30
 poll_lock=asyncio.Lock(); last_checknow_at=0.0; linking_users=set(); profile_lookup_attempted=set()
+simkl_rewatch_plans = {}
 wetrakr_poll_lock=asyncio.Lock()
 logging.basicConfig(level=logging.INFO,format="%(asctime)s [%(levelname)s] %(message)s"); log=logging.getLogger("tracker-bot")
 if DEFAULT_TIMEZONE_NAME == "UTC" and os.getenv("SIMKL_DEFAULT_TIMEZONE"):
@@ -552,16 +553,17 @@ async def call_refresh(uid,u,token,fn,*a,**kw):
     except SimklAuthError:
         token=await refresh_user_token(uid,u); return await fn(token,*a,**kw),token
 
-async def cached_simkl_items(uid,u,token,t,date_from=None,request_cache=None,timeout=None):
+async def cached_simkl_items(uid,u,token,t,date_from=None,request_cache=None,timeout=None,*,allow_rewatch=False):
+    options = {"allow_rewatch": True} if allow_rewatch else {}
     if request_cache is None:
-        return await call_refresh(uid,u,token,simkl.get_all_items,t,date_from=date_from,timeout=timeout)
+        return await call_refresh(uid,u,token,simkl.get_all_items,t,date_from=date_from,timeout=timeout,**options)
 
-    key=("all-items",uid,t,date_from,timeout)
+    key=("all-items",uid,t,date_from,timeout,allow_rewatch)
     cached=request_cache.get(key)
     if cached is not None:
         return cached
 
-    result=await call_refresh(uid,u,token,simkl.get_all_items,t,date_from=date_from,timeout=timeout)
+    result=await call_refresh(uid,u,token,simkl.get_all_items,t,date_from=date_from,timeout=timeout,**options)
     request_cache[key]=result
     return result
 
@@ -574,6 +576,20 @@ async def cached_simkl_activities(uid,u,token,request_cache):
     result=await call_refresh(uid,u,token,simkl.get_activities)
     request_cache[key]=result
     return result
+
+async def simkl_can_read_rewatches(uid,u,token,activities):
+    marker = (u.get("simkl_account_id"), (activities.get("settings") or {}).get("all"))
+    cached = simkl_rewatch_plans.get(uid)
+    if cached is not None and cached[0] == marker:
+        return cached[1], token
+    try:
+        settings, token = await call_refresh(uid,u,token,simkl.get_user_settings)
+    except Exception as exc:
+        log.warning("Could not check SIMKL rewatch eligibility for user %s (%s).", uid, type(exc).__name__)
+        return False, token
+    allowed = (settings.get("account") or {}).get("type") in {"pro", "vip"}
+    simkl_rewatch_plans[uid] = (marker, allowed)
+    return allowed, token
 
 async def seed_history(g,uid,u,token,request_cache=None):
     started=time.monotonic()
@@ -756,17 +772,24 @@ async def process_shows(ch,g,uid,name,member,t,items,profile,batch=None):
     if count and batch is None: await evaluate_achievements(g,uid,notify_channel=ch)
     return count,ok
 
-async def process_movies(ch,g,uid,name,member,items,since,profile,batch=None,scope="movies",diagnose=False):
+async def process_movies(ch,g,uid,name,member,items,since,profile,batch=None,scope="movies",diagnose=False,*,rewatch_since=None):
     announced=await storage.get_announced(g,uid); state=await storage.get_activity_state(g,uid); watches=state["watch_times"]; p=await prefs(g,uid); count=0; ok=True
     decisions = []
     for x in items or []:
         m=x.get("movie") or {}; ids=m.get("ids") or {}; sid=ids.get("simkl"); wr=x.get("last_watched_at")
         dt = parse_iso(wr)
         k = movie_key("movies", sid)
-        prev = watches.get(k)
+        rw = bool(x.get('rewatch_id'))
+        session_key = f"{k}:rewatch:{x['rewatch_id']}" if rw and rewatch_since is not None else k
+        prev = watches.get(session_key)
         reason = None
         if sid is None or not wr:
             reason = "missing movie ID or watch time"
+        elif session_key != k:
+            if session_key in announced or dt == parse_iso(watches.get(k)):
+                reason = "rewatch already seen"
+            elif dt <= rewatch_since:
+                reason = "rewatch at or before search cutoff"
         elif k in announced and prev:
             if dt <= parse_iso(prev):
                 reason = "watch time already seen"
@@ -776,7 +799,6 @@ async def process_movies(ch,g,uid,name,member,items,since,profile,batch=None,sco
             decisions.append((sid, wr, prev, reason or "eligible for delivery"))
         if reason:
             continue
-        rw=bool(x.get('rewatch_id'))
         title=m.get("title","a movie"); poster=simkl_poster_url(m.get("poster")); image=None
         anime_movie = bool(
             ids.get("mal")
@@ -862,8 +884,8 @@ async def process_movies(ch,g,uid,name,member,items,since,profile,batch=None,sco
         runtime=await tmdb.get_watch_runtime(media_type,{**ids,"tmdb":tmdb_movie_id},runtime=m.get("runtime"))
         record={"runtime_minutes":runtime,"media_type":media_type,"title":title,"item_key":k,"watched_at":wr,
                 "genres":m.get("genres") or x.get("genres"),"ids":ids,"amount":xp_for_watch(media_type,runtime)}
-        async def commit(k=k, wr=wr, record=record):
-            await storage.record_activity_batch(g,uid,[k],{k:wr},[record])
+        async def commit(session_key=session_key, wr=wr, record=record):
+            await storage.record_activity_batch(g,uid,[session_key],{session_key:wr},[record])
         detail_meta={"ids":ids,"movie":True}
         if batch is not None:
             batch.add(WatchActivity(str(g),str(uid),scope,ch,
@@ -1446,13 +1468,13 @@ async def poll_one(ch,g,uid,u,gu,request_cache=None,force_reconcile=False,batch=
                 if t=="shows":wc,wo=await process_shows(ch,g,uid,name,member,t,items,profile,batch=batch)
                 else:
                     watch_items = items
+                    cutoff = datetime.now(timezone.utc) - timedelta(days=1)
                     if recover_movies:
                         # A delta may contain a status change or an older watch
                         # for a movie whose latest watch is in the snapshot.
                         full_items,token=await cached_simkl_items(
                             uid,u,token,t,request_cache=request_cache,timeout=HISTORY_FETCH_TIMEOUT_SECONDS
                         )
-                        cutoff = datetime.now(timezone.utc) - timedelta(days=1)
                         by_movie = {
                             ((row.get("movie") or {}).get("ids") or {}).get("simkl"): row
                             for row in items
@@ -1466,8 +1488,19 @@ async def poll_one(ch,g,uid,u,gu,request_cache=None,force_reconcile=False,batch=
                         # The movie processor compares known movies to their
                         # saved watch time and still gates unseen titles by since.
                         watch_items = list(by_movie.values())
+                    rewatch_since = None
+                    if had_watch_baseline and since != EPOCH_ISO:
+                        can_rewatch, token = await simkl_can_read_rewatches(uid,u,token,activities)
+                        if can_rewatch:
+                            rewatch_since = cutoff if recover_movies else max(sdt, cutoff)
+                            session_rows, token = await cached_simkl_items(
+                                uid,u,token,t,date_from=to_iso(rewatch_since),
+                                request_cache=request_cache,allow_rewatch=True,
+                            )
+                            sessions = {row["rewatch_id"]: row for row in session_rows if row.get("rewatch_id")}
+                            watch_items = watch_items + list(sessions.values())
                     wc,wo=await process_movies(ch,g,uid,name,member,watch_items,sdt,profile,batch=batch,
-                                               diagnose=force_reconcile)
+                                               diagnose=force_reconcile,rewatch_since=rewatch_since)
             if not has_delta:
                 sc,so=0,True
             elif batch is None:
